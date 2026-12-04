@@ -1259,6 +1259,26 @@
     document.getElementById('loginView')?.classList.remove('hidden');
   }
 
+  function loginFailureMessage(error) {
+    const code = String(error?.code || '').toLowerCase();
+    const status = Number(error?.status || 0);
+    const detail = String(error?.message || '').toLowerCase();
+
+    if (code === 'email_not_confirmed' || /email.*not.*confirm|confirm.*email/.test(detail)) {
+      return 'Confirme seu e-mail antes de entrar.';
+    }
+    if (code === 'invalid_credentials' || /invalid login credentials/.test(detail)) {
+      return 'O Supabase recusou este e-mail e senha. Confira o e-mail usado nesta conta.';
+    }
+    if (status === 429 || /rate.?limit|too many requests/.test(detail)) {
+      return 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.';
+    }
+    if (status === 0 || status >= 500 || /failed to fetch|network|timed out|timeout|load failed|aborterror/.test(detail)) {
+      return 'Não foi possível conectar ao serviço de acesso. Confira a internet e tente novamente.';
+    }
+    return 'Não foi possível validar o acesso agora. Isso não confirma que a senha esteja incorreta. Confira a conexão e tente novamente.';
+  }
+
   function installAuthBridge() {
     const loginForm = document.getElementById('loginForm');
     loginForm?.addEventListener('submit', async event => {
@@ -1278,20 +1298,49 @@
       updateCloudStatus('Autenticando...');
 
       try {
-        const { data, error } = await client.auth.signInWithPassword({ email, password });
-        if (error) throw error;
-        if (!data.user) throw new Error('Usuário não encontrado');
+        let user;
+        try {
+          const { data, error } = await client.auth.signInWithPassword({ email, password });
+          if (error) throw error;
+          if (!data?.user) {
+            const missingUser = new Error('A resposta de autenticação não trouxe um usuário.');
+            missingUser.code = 'missing_user';
+            missingUser.status = 200;
+            throw missingUser;
+          }
+          user = data.user;
+        } catch (error) {
+          console.warn('[X-Burguer] Falha ao autenticar no Supabase.', {
+            status: Number(error?.status || 0),
+            code: String(error?.code || '')
+          });
+          updateCloudStatus('Conectado · login necessário');
+          notify(loginFailureMessage(error), 'error');
+          return;
+        }
+
         if (document.getElementById('rememberLogin')?.checked) safeSet(LOGIN_EMAIL_KEY, email);
         else safeRemove(LOGIN_EMAIL_KEY);
-        const activated = await activateSession(data.user, 'login');
-        if (activated) notify('Login conectado ao banco online.');
-      } catch (error) {
-        console.error('[X-Burguer] Erro no login Supabase:', error);
-        updateCloudStatus('Conectado · login necessário');
-        const message = /email.*confirm/i.test(String(error?.message || ''))
-          ? 'Confirme seu e-mail antes de entrar.'
-          : 'E-mail ou senha incorretos.';
-        notify(message, 'error');
+
+        try {
+          const activated = await activateSession(user, 'login');
+          if (activated) {
+            notify('Login conectado ao banco online.');
+          } else {
+            updateCloudStatus('Acesso validado · sincronização pendente');
+            notify('Acesso validado, mas a sincronização não começou. Conecte à internet e tente novamente.', 'error');
+          }
+        } catch (error) {
+          console.warn('[X-Burguer] Acesso validado, mas a sincronização inicial falhou.', {
+            status: Number(error?.status || 0),
+            code: String(error?.code || '')
+          });
+          state.connected = false;
+          state.syncing = false;
+          state.lastError = String(error?.message || 'Falha ao iniciar a sincronização.');
+          updateCloudStatus('Acesso validado · sincronização pendente');
+          notify('A senha foi aceita. A falha aconteceu ao sincronizar com o banco; não altere a senha por isso. Tente novamente quando a conexão estiver estável.', 'error');
+        }
       } finally {
         if (submit) submit.disabled = false;
       }
