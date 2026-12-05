@@ -88,6 +88,10 @@ svg{display:block}
 .check-line{cursor:pointer}.check-line input{width:17px;height:17px;accent-color:var(--red)}
 .secure-line{color:#948b85}.secure-line svg{width:15px;height:15px;color:var(--green)}
 .login-submit{width:100%;justify-content:center}
+.login-recovery-link{display:block;margin:14px auto 0;padding:4px;border:0;background:transparent;color:var(--red);font-size:11px;font-weight:700;text-align:center}
+.login-recovery-link:hover{text-decoration:underline;color:var(--red-dark)}
+.login-recovery-link:disabled{cursor:wait;opacity:.6}
+.password-recovery-form h2{margin-top:22px}
 .login-footer{margin-top:18px;padding-top:17px;text-align:center;border-top:1px solid #eee6df;color:#9a918b;font-size:10px}.login-footer strong{color:var(--red)}
 
 /* APP SHELL */

@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'xburguer-entregas-';
-const CACHE_NAME = `${CACHE_PREFIX}pwa-v50`;
+const CACHE_NAME = `${CACHE_PREFIX}pwa-v51`;
 
 const APP_SHELL = [
   './',

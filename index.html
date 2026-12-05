@@ -9,11 +9,11 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <title>X-Burguer Entregas</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=20261204-supabase-migration-v1">
+  <link rel="manifest" href="./manifest.webmanifest?v=20261205-auth-password-recovery-v1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=20261204-supabase-migration-v1">
+  <link rel="stylesheet" href="./styles.css?v=20261205-auth-password-recovery-v1">
   <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js" defer></script>
 </head>
 <body>
@@ -67,6 +67,31 @@
             </div>
 
             <button class="btn btn-primary btn-lg login-submit" type="submit"><span>Entrar no sistema</span><i data-lucide="arrow-right"></i></button>
+            <button class="login-recovery-link" id="forgotPasswordBtn" type="button">Esqueci minha senha</button>
+            <div class="login-footer">Uso interno da <strong>X-Burguer</strong></div>
+          </form>
+          <form class="login-form password-recovery-form hidden" id="passwordRecoveryForm" autocomplete="on">
+            <h2>Crie uma nova senha</h2>
+            <p>Escolha uma senha nova para voltar a acessar o sistema.</p>
+
+            <div class="field login-field">
+              <label for="recoveryPassword">Nova senha</label>
+              <div class="control-with-icon">
+                <i data-lucide="lock-keyhole"></i>
+                <input id="recoveryPassword" type="password" autocomplete="new-password" minlength="8" required>
+              </div>
+            </div>
+
+            <div class="field login-field">
+              <label for="recoveryPasswordConfirm">Confirme a nova senha</label>
+              <div class="control-with-icon">
+                <i data-lucide="lock-keyhole"></i>
+                <input id="recoveryPasswordConfirm" type="password" autocomplete="new-password" minlength="8" required>
+              </div>
+            </div>
+
+            <button class="btn btn-primary btn-lg login-submit" id="saveRecoveryPassword" type="submit"><span>Salvar nova senha</span><i data-lucide="arrow-right"></i></button>
+            <button class="login-recovery-link" id="cancelPasswordRecovery" type="button">Voltar ao login</button>
             <div class="login-footer">Uso interno da <strong>X-Burguer</strong></div>
           </form>
         </div>
@@ -245,6 +270,6 @@
   </div>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
-  <script src="./app.js?v=20261204-supabase-migration-v1"></script>
+  <script src="./app.js?v=20261205-auth-password-recovery-v1"></script>
 </body>
 </html>
