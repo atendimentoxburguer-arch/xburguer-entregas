@@ -31,6 +31,7 @@
   const SYNC_REVISION_KEY_PREFIX = 'xb_cloud_revision_v1_';
   const SYNC_SNAPSHOT_FINGERPRINT_PREFIX = 'xb_cloud_snapshot_fingerprint_v1_';
   const REMOTE_DELIVERY_COLUMNS = 'id,code,client,phone,address,reference,courier_id,fee,order_value,payment,change_for,notes,status,payment_confirmed_at,created_at,updated_at,business_date';
+  const SYNC_DELTA_PAGE_SIZE = 200;
   const HEALTH_CHECK_INTERVAL_MS = 15 * 60 * 1000;
   const HEALTH_CHECK_THROTTLE_MS = 30 * 1000;
 
@@ -1025,6 +1026,133 @@
     };
   }
 
+  async function fetchRemoteRowsByIds(table, keyColumn, ids, columns) {
+    const rows = [];
+    for (let start = 0; start < ids.length; start += SYNC_DELTA_PAGE_SIZE) {
+      const result = await client
+        .from(table)
+        .select(columns)
+        .eq('user_id', currentUser.id)
+        .in(keyColumn, ids.slice(start, start + SYNC_DELTA_PAGE_SIZE));
+      if (result.error) throw result.error;
+      rows.push(...(result.data || []));
+    }
+    return rows;
+  }
+
+  async function fetchRemoteDelta(sinceRevision) {
+    const { data, error } = await client.rpc('xb_get_sync_delta', {
+      p_since_revision: Number(sinceRevision)
+    });
+    if (error) throw error;
+    if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.reset_required !== 'boolean') return null;
+    if (data.reset_required) return null;
+
+    const upserts = data.upserts || {};
+    const deletes = data.deletes || {};
+    const validIds = value => Array.isArray(value)
+      ? [...new Set(value.map(item => String(item ?? '')).filter(Boolean))]
+      : null;
+    const ids = {
+      couriers: validIds(upserts.couriers),
+      deliveries: validIds(upserts.deliveries),
+      closings: validIds(upserts.daily_closings),
+      deletedCouriers: validIds(deletes.couriers),
+      deletedDeliveries: validIds(deletes.deliveries),
+      deletedClosings: validIds(deletes.daily_closings)
+    };
+    if (Object.values(ids).some(value => value === null)) return null;
+    const deltaSize = Object.values(ids).reduce((total, values) => total + values.length, 0);
+    if (deltaSize > 2000 || data.revision === null || data.revision === undefined || !/^\d+$/.test(String(data.revision))) return null;
+
+    const [settingsResult, courierRows, deliveryRows, closingRows] = await Promise.all([
+      data.settings_changed
+        ? client.from('app_settings').select('store_name,default_fee,next_delivery_code,active_business_date,updated_at').eq('user_id', currentUser.id).maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      fetchRemoteRowsByIds('couriers', 'id', ids.couriers, 'id,name,phone,fee,active,created_at,updated_at'),
+      fetchRemoteRowsByIds('deliveries', 'id', ids.deliveries, REMOTE_DELIVERY_COLUMNS),
+      fetchRemoteRowsByIds('daily_closings', 'date', ids.closings, 'date,closed_at,reopened_at,details_v2,delivery_snapshot_v1,legacy_payload,updated_at')
+    ]);
+    if (settingsResult.error) throw settingsResult.error;
+
+    return {
+      revision: data.revision,
+      settingsChanged: Boolean(data.settings_changed),
+      settingsRow: settingsResult.data,
+      upserts: {
+        couriers: courierRows.map(rowToCourier),
+        deliveries: deliveryRows.map(rowToDelivery),
+        closings: closingRows.map(rowToClosing)
+      },
+      deletes: {
+        couriers: ids.deletedCouriers,
+        deliveries: ids.deletedDeliveries,
+        closings: ids.deletedClosings
+      }
+    };
+  }
+
+  async function applyRemoteDelta(delta) {
+    await reconcileClosedDayQueue(clone(queue), null);
+    const snapshot = clone(db);
+    snapshot.settings = snapshot.settings || {};
+    ['couriers', 'deliveries', 'closings'].forEach(type => { snapshot[type] = snapshot[type] || []; });
+
+    if (delta.settingsChanged && delta.settingsRow) {
+      snapshot.settings = {
+        ...snapshot.settings,
+        storeName: delta.settingsRow.store_name,
+        defaultFee: Number(delta.settingsRow.default_fee || 0),
+        nextDeliveryCode: Number(delta.settingsRow.next_delivery_code || 1),
+        activeBusinessDate: delta.settingsRow.active_business_date || ''
+      };
+      if (queue.settingsRev) {
+        snapshot.settings.storeName = db.settings?.storeName;
+        snapshot.settings.defaultFee = db.settings?.defaultFee;
+      }
+    }
+
+    ['couriers', 'deliveries', 'closings'].forEach(type => {
+      const keyField = type === 'closings' ? 'date' : 'id';
+      const records = mapBy(snapshot[type], keyField);
+      (delta.deletes[type] || []).forEach(key => {
+        if (!queue.upserts[type][key]) delete records[key];
+      });
+      (delta.upserts[type] || []).forEach(remoteItem => {
+        const key = String(remoteItem?.[keyField] ?? '');
+        if (!key || queue.deletes[type][key]) {
+          if (key) delete records[key];
+          return;
+        }
+        const localItem = queue.upserts[type][key] ? currentRecord(type, key) : null;
+        records[key] = clone(localItem || remoteItem);
+      });
+      snapshot[type] = Object.values(records);
+    });
+
+    snapshot.settings.password = '';
+    suppressCloudPush = true;
+    window.__xbApplyingRemoteSnapshot = true;
+    try {
+      const next = window.XBDataBridge?.normalize ? window.XBDataBridge.normalize(snapshot) : snapshot;
+      if (next.settings) next.settings.password = '';
+      if (!sameValue(db, next)) {
+        db = next;
+        save();
+        if (typeof renderAll === 'function') renderAll();
+      }
+      trackedSnapshot = snapshotForDiff();
+    } finally {
+      suppressCloudPush = false;
+      window.__xbApplyingRemoteSnapshot = false;
+    }
+    await window.XBLocalCache?.flush();
+    if (!hasPending(queue)) state.lastError = '';
+    rememberSyncRevision(delta.revision);
+    rememberLocalSnapshot();
+    fullSnapshotRequired = false;
+  }
+
   async function applyRemoteSnapshot(snapshot, syncRevision = null) {
     await reconcileClosedDayQueue(clone(queue), snapshot);
     // Alterações feitas enquanto as consultas estavam em trânsito têm prioridade
@@ -1166,10 +1294,7 @@
         && currentRemoteRevision !== null
         && previousRemoteRevision !== null
         && currentRemoteRevision === previousRemoteRevision
-        && safeGet(`${SYNC_SNAPSHOT_FINGERPRINT_PREFIX}${currentUser.id}`)
-        && reason !== 'manual'
-        && reason !== 'apos-exclusao'
-        && reason !== 'online'
+        && localSnapshotMatchesLastSync()
         && reason !== 'conferencia') {
         state.lastError = hasPending(queue) ? (uploadError || state.lastError || 'Alterações aguardando envio') : '';
         state.connected = !state.lastError;
@@ -1177,6 +1302,36 @@
         safeSet(LAST_SYNC_KEY, state.lastSyncAt);
         updateCloudStatus(state.lastError ? 'Conectado · alterações aguardando envio' : 'Conectado');
         return !state.lastError;
+      }
+
+      if (!fullSnapshotRequired
+        && reason !== 'conferencia'
+        && !safeGet(LEGACY_DIRTY_KEY)
+        && !hasPending(queue)
+        && localSnapshotMatchesLastSync()
+        && currentRemoteRevision !== null
+        && previousRemoteRevision !== null
+        && currentRemoteRevision !== previousRemoteRevision) {
+        try {
+          const delta = await fetchRemoteDelta(previousRemoteRevision);
+          if (delta) {
+            if (fetchVersion !== localChangeVersion && !hasPending(queue)) {
+              schedulePull('leitura-desatualizada');
+              return false;
+            }
+            await applyRemoteDelta(delta);
+            const syncedAt = nowIso();
+            state.lastError = hasPending(queue) ? (uploadError || state.lastError) : '';
+            state.connected = !state.lastError;
+            state.lastSyncAt = syncedAt;
+            safeSet(LAST_SYNC_KEY, syncedAt);
+            updateCloudStatus(state.lastError ? 'Dados recebidos · alterações aguardando envio' : (hasPending(queue) ? 'Conectado · alterações aguardando envio' : 'Conectado'));
+            window.dispatchEvent(new CustomEvent('xb:cloud-pulled', { detail: { reason, syncedAt, incremental: true } }));
+            return !state.lastError;
+          }
+        } catch (deltaError) {
+          console.warn('[X-Burguer] Atualização incremental indisponível; conferindo os dados completos.', deltaError);
+        }
       }
 
       let remote = await fetchRemoteSnapshot(currentRemoteRevision);
@@ -1257,6 +1412,7 @@
   async function firstSync() {
     updateCloudStatus('Verificando banco...');
     const currentRemoteRevision = await fetchRemoteSyncRevision();
+    const previousRemoteRevision = savedSyncRevision();
     if (!hasPending(queue)
       && !fullSnapshotRequired
       && !safeGet(LEGACY_DIRTY_KEY)
@@ -1269,6 +1425,29 @@
       safeSet(LAST_SYNC_KEY, state.lastSyncAt);
       updateCloudStatus('Conectado · dados locais atualizados');
       return;
+    }
+
+    if (!hasPending(queue)
+      && !fullSnapshotRequired
+      && !safeGet(LEGACY_DIRTY_KEY)
+      && currentRemoteRevision !== null
+      && previousRemoteRevision !== null
+      && currentRemoteRevision !== previousRemoteRevision
+      && localSnapshotMatchesLastSync()) {
+      try {
+        const delta = await fetchRemoteDelta(previousRemoteRevision);
+        if (delta) {
+          await applyRemoteDelta(delta);
+          state.lastError = '';
+          state.connected = true;
+          state.lastSyncAt = nowIso();
+          safeSet(LAST_SYNC_KEY, state.lastSyncAt);
+          updateCloudStatus('Conectado · alterações recentes recebidas');
+          return;
+        }
+      } catch (deltaError) {
+        console.warn('[X-Burguer] Atualização incremental indisponível; iniciando conferência completa.', deltaError);
+      }
     }
 
     const remote = await fetchRemoteSnapshot(currentRemoteRevision);
