@@ -3,14 +3,19 @@
   window.__xbDatabaseCloudV2Installed = true;
 
   const config = window.XB_SUPABASE_CONFIG || {};
+  const readUrlParam = (source, key) => {
+    const pair = String(source || '').replace(/^[?#]/, '').split('&').find(item => item.split('=')[0] === key);
+    if (!pair) return '';
+    try { return decodeURIComponent(pair.slice(pair.indexOf('=') + 1).replace(/\+/g, ' ')); } catch { return ''; }
+  };
   const authCallbackParams = (() => {
-    const query = new URLSearchParams(window.location.search);
-    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const read = key => hash.get(key) || query.get(key) || '';
+    const query = window.location?.search || '';
+    const hash = window.location?.hash || '';
+    const read = key => readUrlParam(hash, key) || readUrlParam(query, key);
     return {
       type: read('type'),
       errorCode: read('error_code'),
-      hasCode: query.has('code')
+      hasCode: Boolean(readUrlParam(query, 'code'))
     };
   })();
   let passwordRecoveryPending = authCallbackParams.type === 'recovery' || authCallbackParams.hasCode;
