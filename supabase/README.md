@@ -19,9 +19,9 @@ O aplicativo está conectado a um projeto Supabase dedicado da X-Burguer. O arma
 
 Depois do login pelo Supabase Auth, o aplicativo verifica o banco, mantém a sessão, envia alterações automaticamente e recebe mudanças de outros aparelhos via Realtime.
 
-Com as migrações `20261204_add_lightweight_sync_revision_v1.sql` e `20261204_batch_sync_revision_updates.sql`, as verificações periódicas consultam primeiro apenas a revisão do usuário, e cada comando SQL incrementa essa revisão uma vez por usuário, em vez de uma vez por linha. A cópia local conferida é reaproveitada quando continua na mesma revisão; um envio normal não baixa novamente o histórico que acabou de enviar. O histórico completo é recebido no primeiro acesso, quando a revisão muda, quando não há uma cópia local válida e nas conferências manuais/destrutivas. A checagem automática de segurança agora ocorre a cada 15 minutos, com reconciliação ao retornar à janela ou à conexão.
+Com as migrações `20261204_add_lightweight_sync_revision_v1.sql`, `20261204_batch_sync_revision_updates.sql` e `20261204_incremental_sync_changes.sql`, as verificações consultam primeiro apenas a revisão do usuário, e cada comando SQL incrementa essa revisão uma vez por usuário, em vez de uma vez por linha. Quando outro aparelho altera dados, a aplicação recebe só os registros alterados; um diário limitado a cerca de 20 mil chaves permite recuperar mudanças recentes sem transferir todo o histórico. Uma cópia muito antiga, inválida ou com mais de 2 mil mudanças pendentes volta a receber um snapshot completo para manter a consistência. A cópia local conferida é reaproveitada quando continua na mesma revisão, e um envio normal não baixa novamente o histórico que acabou de enviar. A checagem automática de segurança ocorre a cada 15 minutos, com reconciliação ao retornar à janela ou à conexão.
 
-Para ativar a redução em um projeto existente, aplique as duas migrações depois de `20260926_delivery_delete_tombstones_v9.sql`. A segunda também remove o índice de situação não utilizado em `deliveries`.
+Para ativar a redução em um projeto existente, aplique as três migrações depois de `20260926_delivery_delete_tombstones_v9.sql`. A segunda remove o índice de situação não utilizado em `deliveries`; a terceira cria a sincronização incremental.
 
 A criação de uma nova entrega reserva primeiro o número do pedido diretamente no Supabase. Por isso, novos pedidos exigem conexão com a internet no momento do cadastro; isso elimina a possibilidade de dois aparelhos escolherem o mesmo número ao mesmo tempo.
 
@@ -29,7 +29,7 @@ A criação de uma nova entrega reserva primeiro o número do pedido diretamente
 
 Projetos pertencem a organizações do Supabase, não diretamente a contas. Uma transferência normal preserva dados, usuários e URL, mas o Supabase bloqueia transferência entre organizações gratuitas quando a organização de origem está sob restrição de uso. Para continuar gratuito durante essa restrição, crie um **projeto novo** na outra conta e restaure uma cópia dos dados; isso é uma migração, não uma transferência.
 
-O arquivo `fresh-project.sql` consolida `schema.sql` e as 19 migrações necessárias na ordem de dependência. Ele é destinado somente ao SQL Editor de um projeto Supabase novo e vazio. Para regenerá-lo após futuras mudanças de schema, execute `build-fresh-project.ps1`.
+O arquivo `fresh-project.sql` consolida `schema.sql` e as 20 migrações necessárias na ordem de dependência. Ele é destinado somente ao SQL Editor de um projeto Supabase novo e vazio. Para regenerá-lo após futuras mudanças de schema, execute `build-fresh-project.ps1`.
 
 Procedimento:
 

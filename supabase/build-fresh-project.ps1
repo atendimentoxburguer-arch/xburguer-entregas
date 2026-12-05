@@ -21,7 +21,8 @@ $migrationOrder = @(
   '20260918_protect_closed_delivery_days_v10.sql',
   '20260918_align_backup_and_closing_validation_with_business_date_v11.sql',
   '20261204_add_lightweight_sync_revision_v1.sql',
-  '20261204_batch_sync_revision_updates.sql'
+  '20261204_batch_sync_revision_updates.sql',
+  '20261204_incremental_sync_changes.sql'
 )
 
 $parts = [System.Collections.Generic.List[string]]::new()
