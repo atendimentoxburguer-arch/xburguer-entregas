@@ -13,15 +13,15 @@ O aplicativo está conectado a um projeto Supabase dedicado da X-Burguer. O arma
 - Realtime utilizado pelo aplicativo através da tabela de revisão;
 - função `xb_next_delivery_code()` para reserva atômica do número do pedido;
 - restrição `unique (user_id, code)` para impedir duplicidade de número por usuário;
-- índices para consultas por data, situação e entregador.
+- índices para consultas por data e entregador; o índice remoto por situação foi removido por não ser usado pelas consultas do aplicativo.
 
 ## Sincronização
 
 Depois do login pelo Supabase Auth, o aplicativo verifica o banco, mantém a sessão, envia alterações automaticamente e recebe mudanças de outros aparelhos via Realtime.
 
-Com a migração `20261204_add_lightweight_sync_revision_v1.sql`, as verificações periódicas leem primeiro apenas a revisão do usuário. O histórico completo só é baixado quando a revisão muda, no primeiro acesso ou quando a revisão não está disponível. Isso reduz transferência e leituras repetidas em aparelhos que ficam abertos sem alterações.
+Com as migrações `20261204_add_lightweight_sync_revision_v1.sql` e `20261204_batch_sync_revision_updates.sql`, as verificações periódicas consultam primeiro apenas a revisão do usuário, e cada comando SQL incrementa essa revisão uma vez por usuário, em vez de uma vez por linha. A cópia local conferida é reaproveitada quando continua na mesma revisão; um envio normal não baixa novamente o histórico que acabou de enviar. O histórico completo é recebido no primeiro acesso, quando a revisão muda, quando não há uma cópia local válida e nas conferências manuais/destrutivas. A checagem automática de segurança agora ocorre a cada 15 minutos, com reconciliação ao retornar à janela ou à conexão.
 
-Para ativar a redução em um projeto existente, aplique essa migração depois de `20260926_delivery_delete_tombstones_v9.sql`. Se a tabela ainda não existir, o aplicativo mantém a reconciliação anterior até a migração ser aplicada.
+Para ativar a redução em um projeto existente, aplique as duas migrações depois de `20260926_delivery_delete_tombstones_v9.sql`. A segunda também remove o índice de situação não utilizado em `deliveries`.
 
 A criação de uma nova entrega reserva primeiro o número do pedido diretamente no Supabase. Por isso, novos pedidos exigem conexão com a internet no momento do cadastro; isso elimina a possibilidade de dois aparelhos escolherem o mesmo número ao mesmo tempo.
 
@@ -29,7 +29,7 @@ A criação de uma nova entrega reserva primeiro o número do pedido diretamente
 
 Projetos pertencem a organizações do Supabase, não diretamente a contas. Uma transferência normal preserva dados, usuários e URL, mas o Supabase bloqueia transferência entre organizações gratuitas quando a organização de origem está sob restrição de uso. Para continuar gratuito durante essa restrição, crie um **projeto novo** na outra conta e restaure uma cópia dos dados; isso é uma migração, não uma transferência.
 
-O arquivo `fresh-project.sql` consolida `schema.sql` e as 18 migrações necessárias na ordem de dependência. Ele é destinado somente ao SQL Editor de um projeto Supabase novo e vazio. Para regenerá-lo após futuras mudanças de schema, execute `build-fresh-project.ps1`.
+O arquivo `fresh-project.sql` consolida `schema.sql` e as 19 migrações necessárias na ordem de dependência. Ele é destinado somente ao SQL Editor de um projeto Supabase novo e vazio. Para regenerá-lo após futuras mudanças de schema, execute `build-fresh-project.ps1`.
 
 Procedimento:
 
@@ -52,7 +52,7 @@ Procedimento:
 5. Antes de importar, associe as linhas ao `user_id` da nova conta. Os IDs de usuário antigos não existem no projeto novo e não satisfazem as chaves estrangeiras nem as regras RLS.
 6. Configure o aplicativo com o novo URL e a chave publicável; entre e confira entregas, entregadores, lixeira e fechamentos. Mantenha o projeto antigo intacto até confirmar a conferência.
 
-O aplicativo reduz leituras repetidas com `sync_state`, mas os limites gratuitos do Supabase continuam existindo. Uma migração válida para organização nova pode usar a quota dessa organização, porém o mesmo tráfego excessivo pode voltar a restringir o serviço. Confira o painel de uso antes da troca.
+O aplicativo reduz leituras repetidas com `sync_state`, mas os limites gratuitos do Supabase continuam existindo. As quotas atualmente publicadas incluem 500 MB de banco por projeto, 5 GB de tráfego não armazenado em cache e 2 milhões de mensagens Realtime por mês. Acompanhe o painel **Organization → Usage**; o mesmo tráfego excessivo ainda pode restringir o serviço. Consulte a [documentação de uso](https://supabase.com/docs/guides/platform/manage-your-usage) porque as quotas podem mudar.
 
 ## Acesso em produção
 

@@ -187,7 +187,7 @@ test('fila vazia não mascara falha de leitura e verificação automática recup
   assert.equal(h.context.XBCloud.state.lastError, 'Banco temporariamente indisponível');
   h.hook(async () => undefined);
   h.remote.deliveries[1].order_value = 96;
-  await h.intervals.find(item => item.ms === 120000).fn();
+  await h.intervals.find(item => item.ms === 900000).fn();
   assert.equal(h.context.db.deliveries.find(item => item.id === 'd2').orderValue, 96);
   assert.equal(h.context.XBCloud.state.connected, true);
   assert.equal(h.context.XBCloud.state.lastError, '');
