@@ -1,5 +1,5 @@
 (() => {
-  const version = '20261011-sync-resilience-v6';
+  const version = '20261204-supabase-migration-v1';
   window.XB_APP_VERSION = version;
 
   // O HTML pode permanecer aberto por dias em outro computador. Atualizamos

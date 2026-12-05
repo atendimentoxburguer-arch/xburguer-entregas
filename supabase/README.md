@@ -8,8 +8,9 @@ O aplicativo está conectado a um projeto Supabase dedicado da X-Burguer. O arma
 - `public.couriers`: entregadores;
 - `public.deliveries`: entregas e situação do pagamento;
 - `public.daily_closings`: fechamentos, resumos e snapshot das entregas;
+- `public.sync_state`: revisão compacta para detectar mudanças por usuário;
 - RLS habilitado em todas as tabelas;
-- Realtime habilitado nas tabelas operacionais;
+- Realtime utilizado pelo aplicativo através da tabela de revisão;
 - função `xb_next_delivery_code()` para reserva atômica do número do pedido;
 - restrição `unique (user_id, code)` para impedir duplicidade de número por usuário;
 - índices para consultas por data, situação e entregador.
@@ -18,7 +19,40 @@ O aplicativo está conectado a um projeto Supabase dedicado da X-Burguer. O arma
 
 Depois do login pelo Supabase Auth, o aplicativo verifica o banco, mantém a sessão, envia alterações automaticamente e recebe mudanças de outros aparelhos via Realtime.
 
+Com a migração `20261204_add_lightweight_sync_revision_v1.sql`, as verificações periódicas leem primeiro apenas a revisão do usuário. O histórico completo só é baixado quando a revisão muda, no primeiro acesso ou quando a revisão não está disponível. Isso reduz transferência e leituras repetidas em aparelhos que ficam abertos sem alterações.
+
+Para ativar a redução em um projeto existente, aplique essa migração depois de `20260926_delivery_delete_tombstones_v9.sql`. Se a tabela ainda não existir, o aplicativo mantém a reconciliação anterior até a migração ser aplicada.
+
 A criação de uma nova entrega reserva primeiro o número do pedido diretamente no Supabase. Por isso, novos pedidos exigem conexão com a internet no momento do cadastro; isso elimina a possibilidade de dois aparelhos escolherem o mesmo número ao mesmo tempo.
+
+## Criar uma cópia em outra conta Supabase
+
+Projetos pertencem a organizações do Supabase, não diretamente a contas. Uma transferência normal preserva dados, usuários e URL, mas o Supabase bloqueia transferência entre organizações gratuitas quando a organização de origem está sob restrição de uso. Para continuar gratuito durante essa restrição, crie um **projeto novo** na outra conta e restaure uma cópia dos dados; isso é uma migração, não uma transferência.
+
+O arquivo `fresh-project.sql` consolida `schema.sql` e as 18 migrações necessárias na ordem de dependência. Ele é destinado somente ao SQL Editor de um projeto Supabase novo e vazio. Para regenerá-lo após futuras mudanças de schema, execute `build-fresh-project.ps1`.
+
+Procedimento:
+
+1. Se o aplicativo antigo não abrir, mas o SQL Editor do projeto ainda estiver disponível, execute esta consulta no projeto antigo e use **Export → Download CSV**. Ela só lê dados:
+
+   ```sql
+   select jsonb_build_object(
+     'app_settings', coalesce((select jsonb_agg(to_jsonb(x)) from public.app_settings x), '[]'::jsonb),
+     'couriers', coalesce((select jsonb_agg(to_jsonb(x)) from public.couriers x), '[]'::jsonb),
+     'deliveries', coalesce((select jsonb_agg(to_jsonb(x)) from public.deliveries x), '[]'::jsonb),
+     'daily_closings', coalesce((select jsonb_agg(to_jsonb(x)) from public.daily_closings x), '[]'::jsonb),
+     'delivery_tombstones', coalesce((select jsonb_agg(to_jsonb(x)) from public.delivery_tombstones x), '[]'::jsonb)
+   ) as backup;
+   ```
+
+   Se o aplicativo ainda abrir, também é possível usar **Configurações → Backup dos dados**. Guarde o arquivo em local privado.
+2. Na outra conta, crie um projeto Supabase gratuito novo.
+3. Abra o SQL Editor desse projeto vazio e execute todo `fresh-project.sql`.
+4. Em **Authentication → Users**, crie a conta de acesso com o mesmo e-mail e defina uma senha para o projeto novo. Senhas não são copiadas entre projetos. Digite a senha diretamente no painel; não a envie por mensagem.
+5. Antes de importar, associe as linhas ao `user_id` da nova conta. Os IDs de usuário antigos não existem no projeto novo e não satisfazem as chaves estrangeiras nem as regras RLS.
+6. Configure o aplicativo com o novo URL e a chave publicável; entre e confira entregas, entregadores, lixeira e fechamentos. Mantenha o projeto antigo intacto até confirmar a conferência.
+
+O aplicativo reduz leituras repetidas com `sync_state`, mas os limites gratuitos do Supabase continuam existindo. Uma migração válida para organização nova pode usar a quota dessa organização, porém o mesmo tráfego excessivo pode voltar a restringir o serviço. Confira o painel de uso antes da troca.
 
 ## Acesso em produção
 

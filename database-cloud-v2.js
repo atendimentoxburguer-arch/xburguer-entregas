@@ -10,6 +10,7 @@
   const QUEUE_PREFIX = 'xb_cloud_queue_v2_';
   const PRE_MIGRATION_PREFIX = 'xb_cloud_pre_migration_backup_v2_';
   const RECOVERY_PREFIX = 'xb_cloud_recovery_v1_';
+  const SYNC_REVISION_KEY_PREFIX = 'xb_cloud_revision_v1_';
 
   let client = null;
   let currentUser = null;
@@ -25,6 +26,9 @@
   let revisionSequence = 0;
   const revisionSession = Math.random().toString(36).slice(2);
   let syncRequested = false;
+  let syncRevisionSupported = null;
+  let syncRevisionWarningShown = false;
+  let fullSnapshotRequired = true;
   let trackedSnapshot = null;
   let queue = emptyQueue();
 
@@ -57,6 +61,41 @@
 
   function safeRemove(key) {
     try { (window.XBLocalCache || localStorage).removeItem(key); } catch {}
+  }
+
+  function savedSyncRevision() {
+    if (!currentUser?.id) return null;
+    const value = safeGet(`${SYNC_REVISION_KEY_PREFIX}${currentUser.id}`);
+    return value === null || value === '' ? null : String(value);
+  }
+
+  function rememberSyncRevision(value) {
+    if (!currentUser?.id || value === null || value === undefined || value === '') return;
+    safeSet(`${SYNC_REVISION_KEY_PREFIX}${currentUser.id}`, String(value));
+  }
+
+  async function fetchRemoteSyncRevision() {
+    if (!currentUser?.id || !client || syncRevisionSupported === false) return null;
+    try {
+      const { data, error } = await client
+        .from('sync_state')
+        .select('revision')
+        .eq('user_id', currentUser.id)
+        .maybeSingle();
+      if (error) throw error;
+      syncRevisionSupported = true;
+      return data?.revision === null || data?.revision === undefined ? null : String(data.revision);
+    } catch (error) {
+      const missingTable = error?.code === 'PGRST205'
+        || error?.code === '42P01'
+        || /(?:could not find the table|relation .*sync_state.* does not exist)/i.test(String(error?.message || ''));
+      if (missingTable) syncRevisionSupported = false;
+      if (!syncRevisionWarningShown) {
+        syncRevisionWarningShown = true;
+        console.warn('[X-Burguer] Revisão rápida de sincronização indisponível; usando reconciliação completa até a migração do banco.', error);
+      }
+      return null;
+    }
   }
 
   function formatDateTime(value) {
@@ -894,7 +933,10 @@
     throw new Error(`Limite de segurança atingido ao carregar ${table}. A sincronização foi interrompida para evitar perda visual de dados.`);
   }
 
-  async function fetchRemoteSnapshot() {
+  async function fetchRemoteSnapshot(syncRevision = undefined) {
+    // Capture this before reading the larger tables so a concurrent write
+    // causes the next check to fetch a fresh snapshot.
+    const remoteRevision = syncRevision === undefined ? await fetchRemoteSyncRevision() : syncRevision;
     const [settingsResult, couriersRows, deliveriesRows, closingsRows] = await Promise.all([
       client.from('app_settings').select('*').eq('user_id', currentUser.id).maybeSingle(),
       fetchAllRemoteRows('couriers', ['name', 'id']),
@@ -925,11 +967,12 @@
       hasRemoteState: Boolean(settingsRow || snapshot.couriers.length || snapshot.deliveries.length || snapshot.closings.length),
       hasBusinessData: Boolean(snapshot.couriers.length || snapshot.deliveries.length || snapshot.closings.length),
       settingsUpdatedAt: settingsRow?.updated_at || '',
+      syncRevision: remoteRevision,
       snapshot: window.XBDataBridge?.normalize ? window.XBDataBridge.normalize(snapshot) : snapshot
     };
   }
 
-  async function applyRemoteSnapshot(snapshot) {
+  async function applyRemoteSnapshot(snapshot, syncRevision = null) {
     await reconcileClosedDayQueue(clone(queue), snapshot);
     // Alterações feitas enquanto as consultas estavam em trânsito têm prioridade
     // até serem confirmadas. Inclui edições existentes e exclusões, não só novos IDs.
@@ -968,6 +1011,8 @@
     }
     await window.XBLocalCache?.flush();
     if (!hasPending(queue)) state.lastError = '';
+    rememberSyncRevision(syncRevision);
+    fullSnapshotRequired = false;
   }
 
   function recordTime(item, fallback = 0) {
@@ -1061,7 +1106,21 @@
 
     try {
       const fetchVersion = localChangeVersion;
-      let remote = await fetchRemoteSnapshot();
+      const currentRemoteRevision = await fetchRemoteSyncRevision();
+      const previousRemoteRevision = savedSyncRevision();
+      if (!fullSnapshotRequired
+        && currentRemoteRevision !== null
+        && previousRemoteRevision !== null
+        && currentRemoteRevision === previousRemoteRevision) {
+        state.lastError = hasPending(queue) ? (uploadError || state.lastError || 'Alterações aguardando envio') : '';
+        state.connected = !state.lastError;
+        state.lastSyncAt = nowIso();
+        safeSet(LAST_SYNC_KEY, state.lastSyncAt);
+        updateCloudStatus(state.lastError ? 'Conectado · alterações aguardando envio' : 'Conectado');
+        return !state.lastError;
+      }
+
+      let remote = await fetchRemoteSnapshot(currentRemoteRevision);
       if (fetchVersion !== localChangeVersion && !hasPending(queue)) {
         // Outro envio terminou depois que a leitura começou: não aplique essa
         // resposta antiga por cima de dados já confirmados em outro pedido.
@@ -1083,7 +1142,7 @@
 
       if (!remote.hasRemoteState && localHasMeaningfulData()) return false;
 
-      await applyRemoteSnapshot(remote.snapshot);
+      await applyRemoteSnapshot(remote.snapshot, remote.syncRevision);
       const syncedAt = nowIso();
       state.lastError = hasPending(queue) ? (uploadError || state.lastError) : '';
       state.connected = !state.lastError;
@@ -1093,6 +1152,7 @@
       window.dispatchEvent(new CustomEvent('xb:cloud-pulled', { detail: { reason, syncedAt } }));
       return !state.lastError;
     } catch (error) {
+      fullSnapshotRequired = true;
       state.connected = false;
       state.lastError = String(error?.message || error);
       console.error('[X-Burguer] Falha ao receber dados do Supabase:', error);
@@ -1142,7 +1202,7 @@
     if (hasPending(queue)) {
       await pushPendingChanges('recuperacao-offline');
       const refreshed = await fetchRemoteSnapshot();
-      await applyRemoteSnapshot(refreshed.snapshot);
+      await applyRemoteSnapshot(refreshed.snapshot, refreshed.syncRevision);
       return;
     }
 
@@ -1154,7 +1214,7 @@
       }
       if (!hasPending(queue)) safeRemove(LEGACY_DIRTY_KEY);
       const refreshed = await fetchRemoteSnapshot();
-      await applyRemoteSnapshot(refreshed.snapshot);
+      await applyRemoteSnapshot(refreshed.snapshot, refreshed.syncRevision);
       return;
     }
 
@@ -1169,13 +1229,13 @@
       await pushPendingChanges('migracao-inicial');
       if (hasPending(queue)) throw new Error('Migração inicial incompleta');
       const refreshed = await fetchRemoteSnapshot();
-      await applyRemoteSnapshot(refreshed.snapshot);
+      await applyRemoteSnapshot(refreshed.snapshot, refreshed.syncRevision);
       notify('Dados deste aparelho enviados para o banco online.');
       return;
     }
 
     if (remote.hasRemoteState) {
-      await applyRemoteSnapshot(remote.snapshot);
+      await applyRemoteSnapshot(remote.snapshot, remote.syncRevision);
       return;
     }
 
@@ -1183,20 +1243,23 @@
     persistQueue();
     await pushPendingChanges('inicializacao');
     const initialized = await fetchRemoteSnapshot();
-    await applyRemoteSnapshot(initialized.snapshot);
+    await applyRemoteSnapshot(initialized.snapshot, initialized.syncRevision);
   }
 
   function subscribeRealtime() {
     if (!config.realtime || !currentUser || !client || !navigator.onLine) return;
     if (realtimeChannel) client.removeChannel(realtimeChannel).catch(() => {});
 
-    realtimeChannel = client
-      .channel(`xb-sync-v2-${currentUser.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings', filter: `user_id=eq.${currentUser.id}` }, () => schedulePull('settings'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'couriers', filter: `user_id=eq.${currentUser.id}` }, () => schedulePull('couriers'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'deliveries', filter: `user_id=eq.${currentUser.id}` }, () => schedulePull('deliveries'))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'daily_closings', filter: `user_id=eq.${currentUser.id}` }, () => schedulePull('closings'))
-      .subscribe();
+    const tables = syncRevisionSupported
+      ? ['sync_state']
+      : ['app_settings', 'couriers', 'deliveries', 'daily_closings'];
+    let channel = client.channel(`xb-sync-v2-${currentUser.id}`);
+    tables.forEach(table => {
+      channel = channel.on('postgres_changes', {
+        event: '*', schema: 'public', table, filter: `user_id=eq.${currentUser.id}`
+      }, () => schedulePull(syncRevisionSupported ? 'revision' : table));
+    });
+    realtimeChannel = channel.subscribe();
   }
 
   function canUseOfflineSession(user) {
@@ -1204,6 +1267,7 @@
   }
 
   async function activateSession(user, source = 'session') {
+    if (currentUser?.id && currentUser.id !== user?.id) fullSnapshotRequired = true;
     currentUser = user;
     queue = loadQueue(user.id);
     trackedSnapshot = snapshotForDiff();
