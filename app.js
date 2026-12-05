@@ -1,5 +1,5 @@
 (() => {
-  const version = '20261204-auth-sync-message-v1';
+  const version = '20261204-supabase-migration-v1';
   window.XB_APP_VERSION = version;
 
   // O HTML pode permanecer aberto por dias em outro computador. Atualizamos
