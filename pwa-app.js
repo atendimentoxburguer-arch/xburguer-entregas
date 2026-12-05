@@ -1,7 +1,7 @@
 (() => {
   if (window.__xbPwaInstalled) return;
   window.__xbPwaInstalled = true;
-  const APP_VERSION = '20261011-sync-resilience-v6';
+  const APP_VERSION = '20261204-supabase-migration-v1';
 
   let deferredPrompt = null;
   let installButton = null;
