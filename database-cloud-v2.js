@@ -3,6 +3,19 @@
   window.__xbDatabaseCloudV2Installed = true;
 
   const config = window.XB_SUPABASE_CONFIG || {};
+  const authCallbackParams = (() => {
+    const query = new URLSearchParams(window.location.search);
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const read = key => hash.get(key) || query.get(key) || '';
+    return {
+      type: read('type'),
+      errorCode: read('error_code'),
+      hasCode: query.has('code')
+    };
+  })();
+  let passwordRecoveryPending = authCallbackParams.type === 'recovery' || authCallbackParams.hasCode;
+  let passwordRecoveryEventSeen = false;
+  let passwordRecoveryUser = null;
   const LAST_SYNC_KEY = 'xb_cloud_last_sync_v2';
   const LEGACY_DIRTY_KEY = 'xb_cloud_dirty_v1';
   const AUTH_STORAGE_KEY = 'xb_supabase_auth_v1';
@@ -1321,6 +1334,63 @@
     try { sessionStorage.removeItem(SESSION_KEY); } catch {}
     document.getElementById('appView')?.classList.add('hidden');
     document.getElementById('loginView')?.classList.remove('hidden');
+    document.getElementById('loginForm')?.classList.remove('hidden');
+    document.getElementById('passwordRecoveryForm')?.classList.add('hidden');
+    passwordRecoveryPending = false;
+    passwordRecoveryUser = null;
+  }
+
+  function showPasswordRecoveryForm(user) {
+    passwordRecoveryPending = true;
+    passwordRecoveryUser = user || passwordRecoveryUser;
+    document.getElementById('appView')?.classList.add('hidden');
+    document.getElementById('loginView')?.classList.remove('hidden');
+    document.getElementById('loginForm')?.classList.add('hidden');
+    document.getElementById('passwordRecoveryForm')?.classList.remove('hidden');
+    if (passwordRecoveryUser?.email) {
+      const email = document.getElementById('loginEmail');
+      if (email) email.value = passwordRecoveryUser.email;
+    }
+    document.getElementById('recoveryPassword')?.focus();
+  }
+
+  function clearAuthCallbackUrl() {
+    try {
+      const url = new URL(window.location.href);
+      ['code', 'token_hash', 'type', 'error', 'error_code', 'error_description', 'sb'].forEach(key => url.searchParams.delete(key));
+      url.hash = '';
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}`);
+    } catch {}
+  }
+
+  function recoveryRedirectUrl() {
+    const url = new URL('./', window.location.href);
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  }
+
+  function recoveryFailureMessage(error) {
+    const code = String(error?.code || '').toLowerCase();
+    const status = Number(error?.status || 0);
+    const detail = String(error?.message || '').toLowerCase();
+
+    if (status === 429 || /rate.?limit|too many requests/.test(detail)) {
+      return 'Muitos pedidos de recuperação. Aguarde alguns minutos e tente novamente.';
+    }
+    if (/redirect.*(url|allow)|not.*allow.*redirect|redirect.*not.*allowed/.test(detail)) {
+      return 'O Supabase ainda não autorizou o endereço do aplicativo. Em Authentication → URL Configuration, confira o Site URL e as Redirect URLs do GitHub Pages.';
+    }
+    if (code === 'weak_password' || /password.*(weak|short)|at least \d+ characters/.test(detail)) {
+      return 'A senha precisa ser mais forte. Use pelo menos 8 caracteres e tente novamente.';
+    }
+    if (/otp_expired|expired|invalid.*token|session.*missing/.test(`${code} ${detail}`)) {
+      return 'Este link expirou ou já foi usado. Solicite uma nova redefinição de senha.';
+    }
+    if (status === 0 || status >= 500 || /failed to fetch|network|timed out|timeout|load failed|aborterror/.test(detail)) {
+      return 'Não foi possível conectar ao serviço de acesso. Confira a internet e tente novamente.';
+    }
+    return 'Não foi possível concluir a recuperação. Solicite um novo link e tente novamente.';
   }
 
   function loginFailureMessage(error) {
@@ -1332,7 +1402,7 @@
       return 'Confirme seu e-mail antes de entrar.';
     }
     if (code === 'invalid_credentials' || /invalid login credentials/.test(detail)) {
-      return 'O Supabase recusou este e-mail e senha. Confira o e-mail usado nesta conta.';
+      return 'O Supabase recusou este e-mail e senha. Confira os dados ou use “Esqueci minha senha”.';
     }
     if (status === 429 || /rate.?limit|too many requests/.test(detail)) {
       return 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.';
@@ -1345,6 +1415,96 @@
 
   function installAuthBridge() {
     const loginForm = document.getElementById('loginForm');
+    const recoveryForm = document.getElementById('passwordRecoveryForm');
+
+    document.getElementById('forgotPasswordBtn')?.addEventListener('click', async event => {
+      event.preventDefault();
+      if (!client) {
+        notify('O serviço de acesso ainda está iniciando. Aguarde alguns segundos e tente novamente.', 'error');
+        return;
+      }
+      if (!navigator.onLine) {
+        notify('Conecte à internet para receber o link de recuperação.', 'error');
+        return;
+      }
+
+      const emailInput = document.getElementById('loginEmail');
+      if (!emailInput?.reportValidity()) return;
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const { error } = await client.auth.resetPasswordForEmail(emailInput.value.trim(), {
+          redirectTo: recoveryRedirectUrl()
+        });
+        if (error) throw error;
+        notify('Se este e-mail estiver cadastrado, enviaremos um link para redefinir a senha. Confira também a caixa de spam.');
+      } catch (error) {
+        console.warn('[X-Burguer] Falha ao solicitar recuperação de senha.', {
+          status: Number(error?.status || 0),
+          code: String(error?.code || '')
+        });
+        notify(recoveryFailureMessage(error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    recoveryForm?.addEventListener('submit', async event => {
+      if (!client) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+
+      const password = document.getElementById('recoveryPassword')?.value || '';
+      const confirmation = document.getElementById('recoveryPasswordConfirm')?.value || '';
+      if (password !== confirmation) {
+        notify('As senhas não coincidem. Confira os dois campos.', 'error');
+        document.getElementById('recoveryPasswordConfirm')?.focus();
+        return;
+      }
+      if (!navigator.onLine) {
+        notify('Conecte à internet para salvar a nova senha.', 'error');
+        return;
+      }
+
+      const submit = recoveryForm.querySelector('button[type="submit"]');
+      if (submit) submit.disabled = true;
+      try {
+        const { error } = await client.auth.updateUser({ password });
+        if (error) throw error;
+
+        const email = passwordRecoveryUser?.email || document.getElementById('loginEmail')?.value || '';
+        try {
+          const { error: signOutError } = await client.auth.signOut({ scope: 'local' });
+          if (signOutError) console.warn('[X-Burguer] Não foi possível encerrar a sessão de recuperação local.');
+        } catch {
+          console.warn('[X-Burguer] Não foi possível encerrar a sessão de recuperação local.');
+        }
+        passwordRecoveryPending = false;
+        passwordRecoveryUser = null;
+        clearAuthCallbackUrl();
+        showLoginOnly();
+        if (email) document.getElementById('loginEmail').value = email;
+        document.getElementById('recoveryPassword').value = '';
+        document.getElementById('recoveryPasswordConfirm').value = '';
+        notify('Senha atualizada. Entre com o e-mail e a nova senha.');
+      } catch (error) {
+        console.warn('[X-Burguer] Falha ao salvar a nova senha.', {
+          status: Number(error?.status || 0),
+          code: String(error?.code || '')
+        });
+        notify(recoveryFailureMessage(error), 'error');
+      } finally {
+        if (submit) submit.disabled = false;
+      }
+    });
+
+    document.getElementById('cancelPasswordRecovery')?.addEventListener('click', async () => {
+      try { await client?.auth.signOut({ scope: 'local' }); } catch {}
+      clearAuthCallbackUrl();
+      showLoginOnly();
+      notify('Você voltou ao login. Para trocar a senha depois, solicite um novo link.');
+    });
+
     loginForm?.addEventListener('submit', async event => {
       if (!client) return;
       event.preventDefault();
@@ -1482,6 +1642,22 @@
       }
     });
 
+    client.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        passwordRecoveryEventSeen = true;
+        showPasswordRecoveryForm(session?.user);
+        clearAuthCallbackUrl();
+        updateCloudStatus('Defina uma nova senha');
+        return;
+      }
+      if (event === 'SIGNED_OUT') {
+        currentUser = null;
+        queue = emptyQueue();
+        showLoginOnly();
+        updateCloudStatus('Conectado · faça login');
+      }
+    });
+
     window.XBCloud = {
       state,
       configured: true,
@@ -1510,17 +1686,24 @@
       updateCloudStatus(hasPending(queue) ? 'Offline · alterações guardadas no aparelho' : 'Offline · usando dados locais');
     });
 
-    client.auth.onAuthStateChange(event => {
-      if (event === 'SIGNED_OUT') {
-        currentUser = null;
-        queue = emptyQueue();
-        showLoginOnly();
-        updateCloudStatus('Conectado · faça login');
-      }
-    });
-
     const { data, error } = await client.auth.getSession();
     if (error) console.warn('[X-Burguer] Sessão Supabase:', error);
+    if (authCallbackParams.errorCode) {
+      clearAuthCallbackUrl();
+      notify(recoveryFailureMessage({ code: authCallbackParams.errorCode }), 'error');
+    }
+    if (passwordRecoveryPending) {
+      if (passwordRecoveryEventSeen && data?.session?.user) {
+        showPasswordRecoveryForm(data.session.user);
+        clearAuthCallbackUrl();
+        updateCloudStatus('Defina uma nova senha');
+      } else {
+        clearAuthCallbackUrl();
+        passwordRecoveryPending = false;
+        notify(recoveryFailureMessage({ code: authCallbackParams.errorCode || 'otp_expired' }), 'error');
+      }
+      if (passwordRecoveryEventSeen) return;
+    }
     if (data?.session?.user) {
       await activateSession(data.session.user, 'restored-session');
     } else {

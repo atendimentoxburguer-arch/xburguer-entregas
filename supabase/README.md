@@ -60,6 +60,13 @@ O primeiro acesso já foi concluído. O botão de criação de conta foi removid
 
 Em qualquer outro aparelho, use o mesmo e-mail e a mesma senha da conta já cadastrada. A área **Configurações > Acesso seguro** pode ser usada para alterar essas credenciais.
 
+Se esquecer a senha, use **Esqueci minha senha** na tela de login. O link do e-mail retorna ao endereço publicado do aplicativo e permite definir uma senha nova para o usuário existente, sem apagar a conta ou os dados. No painel Supabase, em **Authentication → URL Configuration**, mantenha:
+
+- **Site URL:** `https://atendimentoxburguer-arch.github.io/xburguer-entregas/`
+- **Redirect URLs:** `https://atendimentoxburguer-arch.github.io/xburguer-entregas/` e `https://atendimentoxburguer-arch.github.io/xburguer-entregas/**`
+
+Se o endereço de produção mudar, atualize esses valores para o endereço publicado atual. Links de recuperação expiram e só podem ser usados uma vez; nesse caso, solicite outro pelo login.
+
 ## Segurança
 
 O GitHub Pages contém apenas a URL do projeto e uma chave **publishable**. Isso é esperado para aplicações frontend com Supabase, com RLS protegendo os dados.

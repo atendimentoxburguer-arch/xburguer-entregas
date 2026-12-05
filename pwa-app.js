@@ -1,7 +1,7 @@
 (() => {
   if (window.__xbPwaInstalled) return;
   window.__xbPwaInstalled = true;
-  const APP_VERSION = '20261204-supabase-migration-v1';
+  const APP_VERSION = '20261205-auth-password-recovery-v1';
 
   let deferredPrompt = null;
   let installButton = null;
