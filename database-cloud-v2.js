@@ -29,6 +29,10 @@
   const PRE_MIGRATION_PREFIX = 'xb_cloud_pre_migration_backup_v2_';
   const RECOVERY_PREFIX = 'xb_cloud_recovery_v1_';
   const SYNC_REVISION_KEY_PREFIX = 'xb_cloud_revision_v1_';
+  const SYNC_SNAPSHOT_FINGERPRINT_PREFIX = 'xb_cloud_snapshot_fingerprint_v1_';
+  const REMOTE_DELIVERY_COLUMNS = 'id,code,client,phone,address,reference,courier_id,fee,order_value,payment,change_for,notes,status,payment_confirmed_at,created_at,updated_at,business_date';
+  const HEALTH_CHECK_INTERVAL_MS = 15 * 60 * 1000;
+  const HEALTH_CHECK_THROTTLE_MS = 30 * 1000;
 
   let client = null;
   let currentUser = null;
@@ -42,11 +46,12 @@
   let pullInFlight = null;
   let localChangeVersion = 0;
   let revisionSequence = 0;
+  let lastHealthCheckAt = 0;
   const revisionSession = Math.random().toString(36).slice(2);
   let syncRequested = false;
   let syncRevisionSupported = null;
   let syncRevisionWarningShown = false;
-  let fullSnapshotRequired = true;
+  let fullSnapshotRequired = false;
   let trackedSnapshot = null;
   let queue = emptyQueue();
 
@@ -90,6 +95,28 @@
   function rememberSyncRevision(value) {
     if (!currentUser?.id || value === null || value === undefined || value === '') return;
     safeSet(`${SYNC_REVISION_KEY_PREFIX}${currentUser.id}`, String(value));
+  }
+
+  function localSnapshotFingerprint() {
+    const snapshot = snapshotForDiff();
+    snapshot.settings.nextDeliveryCode = Number(db.settings?.nextDeliveryCode || 1);
+    snapshot.settings.activeBusinessDate = String(db.settings?.activeBusinessDate || '');
+    const serialized = JSON.stringify(snapshot);
+    let hash = 2166136261;
+    for (let index = 0; index < serialized.length; index += 1) {
+      hash = Math.imul(hash ^ serialized.charCodeAt(index), 16777619);
+    }
+    return `${serialized.length}:${(hash >>> 0).toString(36)}`;
+  }
+
+  function localSnapshotMatchesLastSync() {
+    if (!currentUser?.id) return false;
+    return safeGet(`${SYNC_SNAPSHOT_FINGERPRINT_PREFIX}${currentUser.id}`) === localSnapshotFingerprint();
+  }
+
+  function rememberLocalSnapshot() {
+    if (!currentUser?.id) return;
+    safeSet(`${SYNC_SNAPSHOT_FINGERPRINT_PREFIX}${currentUser.id}`, localSnapshotFingerprint());
   }
 
   async function fetchRemoteSyncRevision() {
@@ -234,6 +261,7 @@
       throw new Error('Sem espaço para preservar uma alteração antiga. Exporte um backup antes de tentar novamente.');
     }
     await window.XBLocalCache?.flush();
+    fullSnapshotRequired = true;
     return true;
   }
 
@@ -524,10 +552,10 @@
     let closings = snapshot?.closings;
     let deliveries = snapshot?.deliveries;
     if (!snapshot) {
-      closings = (await fetchAllRemoteRows('daily_closings', ['date'])).map(rowToClosing);
+      closings = (await fetchAllRemoteRows('daily_closings', ['date'], 'date,closed_at,reopened_at,details_v2,delivery_snapshot_v1,legacy_payload,updated_at')).map(rowToClosing);
       deliveries = [];
       for (let start = 0; start < deliveryKeys.length; start += 200) {
-        const result = await client.from('deliveries').select('*').eq('user_id', currentUser.id).in('id', deliveryKeys.slice(start, start + 200));
+        const result = await client.from('deliveries').select(REMOTE_DELIVERY_COLUMNS).eq('user_id', currentUser.id).in('id', deliveryKeys.slice(start, start + 200));
         if (result.error) throw result.error;
         deliveries.push(...(result.data || []).map(rowToDelivery));
       }
@@ -607,7 +635,7 @@
       // ou editada em outro aparelho.
       const remoteResult = await client
         .from('deliveries')
-        .select('*')
+        .select(REMOTE_DELIVERY_COLUMNS)
         .eq('user_id', currentUser.id)
         .in('id', keys);
       if (remoteResult.error) throw remoteResult.error;
@@ -687,7 +715,7 @@
           .eq('user_id', currentUser.id).eq('id', row.id).eq('updated_at', expected).select('id');
         if (updated.error) throw updated.error;
         if (!updated.data?.length) {
-          const latest = await client.from('deliveries').select('*').eq('user_id', currentUser.id).eq('id', row.id).maybeSingle();
+          const latest = await client.from('deliveries').select(REMOTE_DELIVERY_COLUMNS).eq('user_id', currentUser.id).eq('id', row.id).maybeSingle();
           if (latest.error) throw latest.error;
           await preserveConflict(type, 'upserts', key, batch.upserts[type][key], localCopy,
             latest.data ? rowToDelivery(latest.data) : null, 'Entrega alterada em outro aparelho durante o envio.');
@@ -804,6 +832,14 @@
       await syncDeletes(batch, 'couriers');
       await window.XBLocalCache?.flush();
 
+      if (!hasPending(queue) && !fullSnapshotRequired) {
+        const confirmedRevision = await fetchRemoteSyncRevision();
+        if (confirmedRevision !== null) {
+          rememberSyncRevision(confirmedRevision);
+          rememberLocalSnapshot();
+        }
+      }
+
       const syncedAt = nowIso();
       localChangeVersion += 1;
       state.connected = true;
@@ -812,7 +848,6 @@
       if (!hasPending(queue)) safeRemove(LEGACY_DIRTY_KEY);
       updateCloudStatus(hasPending(queue) ? 'Conectado · finalizando sincronização' : 'Conectado');
       window.dispatchEvent(new CustomEvent('xb:cloud-synced', { detail: { reason, syncedAt, pending: pendingCount(queue) } }));
-      schedulePull('apos-envio');
       succeeded = true;
       return true;
     } catch (error) {
@@ -924,7 +959,7 @@
   // O Data API do Supabase pagina respostas em até 1.000 linhas por padrão.
   // Sem paginação, ao passar de 1.000 entregas o pull trazia apenas os registros
   // mais antigos e podia fazer as entregas recém-cadastradas "sumirem" da tela.
-  async function fetchAllRemoteRows(table, orderBy = []) {
+  async function fetchAllRemoteRows(table, orderBy = [], columns = '*') {
     const PAGE_SIZE = 500;
     const MAX_ROWS = 100000;
     const rows = [];
@@ -932,7 +967,7 @@
     for (let from = 0; from < MAX_ROWS; from += PAGE_SIZE) {
       let query = client
         .from(table)
-        .select('*')
+        .select(columns)
         .eq('user_id', currentUser.id);
 
       for (const column of orderBy) {
@@ -956,10 +991,10 @@
     // causes the next check to fetch a fresh snapshot.
     const remoteRevision = syncRevision === undefined ? await fetchRemoteSyncRevision() : syncRevision;
     const [settingsResult, couriersRows, deliveriesRows, closingsRows] = await Promise.all([
-      client.from('app_settings').select('*').eq('user_id', currentUser.id).maybeSingle(),
-      fetchAllRemoteRows('couriers', ['name', 'id']),
-      fetchAllRemoteRows('deliveries', ['created_at', 'id']),
-      fetchAllRemoteRows('daily_closings', ['date'])
+      client.from('app_settings').select('store_name,default_fee,next_delivery_code,active_business_date,updated_at').eq('user_id', currentUser.id).maybeSingle(),
+      fetchAllRemoteRows('couriers', ['name', 'id'], 'id,name,phone,fee,active,created_at,updated_at'),
+      fetchAllRemoteRows('deliveries', ['created_at', 'id'], REMOTE_DELIVERY_COLUMNS),
+      fetchAllRemoteRows('daily_closings', ['date'], 'date,closed_at,reopened_at,details_v2,delivery_snapshot_v1,legacy_payload,updated_at')
     ]);
 
     if (settingsResult.error) throw settingsResult.error;
@@ -1030,6 +1065,7 @@
     await window.XBLocalCache?.flush();
     if (!hasPending(queue)) state.lastError = '';
     rememberSyncRevision(syncRevision);
+    rememberLocalSnapshot();
     fullSnapshotRequired = false;
   }
 
@@ -1129,7 +1165,12 @@
       if (!fullSnapshotRequired
         && currentRemoteRevision !== null
         && previousRemoteRevision !== null
-        && currentRemoteRevision === previousRemoteRevision) {
+        && currentRemoteRevision === previousRemoteRevision
+        && safeGet(`${SYNC_SNAPSHOT_FINGERPRINT_PREFIX}${currentUser.id}`)
+        && reason !== 'manual'
+        && reason !== 'apos-exclusao'
+        && reason !== 'online'
+        && reason !== 'conferencia') {
         state.lastError = hasPending(queue) ? (uploadError || state.lastError || 'Alterações aguardando envio') : '';
         state.connected = !state.lastError;
         state.lastSyncAt = nowIso();
@@ -1215,7 +1256,22 @@
 
   async function firstSync() {
     updateCloudStatus('Verificando banco...');
-    const remote = await fetchRemoteSnapshot();
+    const currentRemoteRevision = await fetchRemoteSyncRevision();
+    if (!hasPending(queue)
+      && !fullSnapshotRequired
+      && !safeGet(LEGACY_DIRTY_KEY)
+      && currentRemoteRevision !== null
+      && currentRemoteRevision === savedSyncRevision()
+      && localSnapshotMatchesLastSync()) {
+      state.lastError = '';
+      state.connected = true;
+      state.lastSyncAt = nowIso();
+      safeSet(LAST_SYNC_KEY, state.lastSyncAt);
+      updateCloudStatus('Conectado · dados locais atualizados');
+      return;
+    }
+
+    const remote = await fetchRemoteSnapshot(currentRemoteRevision);
 
     if (hasPending(queue)) {
       await pushPendingChanges('recuperacao-offline');
@@ -1275,7 +1331,14 @@
     tables.forEach(table => {
       channel = channel.on('postgres_changes', {
         event: '*', schema: 'public', table, filter: `user_id=eq.${currentUser.id}`
-      }, () => schedulePull(syncRevisionSupported ? 'revision' : table));
+      }, payload => {
+        const eventRevision = payload?.new?.revision;
+        if (table === 'sync_state'
+          && eventRevision !== null
+          && eventRevision !== undefined
+          && String(eventRevision) === savedSyncRevision()) return;
+        schedulePull(syncRevisionSupported ? 'revision' : table);
+      });
     });
     realtimeChannel = channel.subscribe();
   }
@@ -1615,6 +1678,9 @@
 
   async function healthCheck() {
     if (!currentUser || !navigator.onLine || document.hidden || pushInFlight || pullInFlight) return;
+    const checkedAt = Date.now();
+    if (checkedAt - lastHealthCheckAt < HEALTH_CHECK_THROTTLE_MS) return;
+    lastHealthCheckAt = checkedAt;
     try {
       // Reconcilia também após suspensão do notebook ou perda silenciosa do realtime.
       await pullRemoteSnapshot('verificacao');
@@ -1676,7 +1742,7 @@
 
     installSaveBridge();
     installAuthBridge();
-    setInterval(healthCheck, 120000);
+    setInterval(healthCheck, HEALTH_CHECK_INTERVAL_MS);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) healthCheck(); });
     window.addEventListener('focus', healthCheck);
 

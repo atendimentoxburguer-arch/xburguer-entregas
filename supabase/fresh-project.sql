@@ -79,8 +79,6 @@ on conflict (user_id) do nothing;
 
 create index if not exists deliveries_user_created_idx
   on public.deliveries (user_id, created_at desc);
-create index if not exists deliveries_user_status_idx
-  on public.deliveries (user_id, status);
 create index if not exists deliveries_user_courier_idx
   on public.deliveries (user_id, courier_id);
 
@@ -122,53 +120,70 @@ language plpgsql
 security definer
 set search_path = ''
 as $$
-declare
-  affected_user_id uuid;
 begin
-  if tg_op = 'DELETE' then
-    affected_user_id := old.user_id;
-  else
-    affected_user_id := new.user_id;
+  if tg_op = 'INSERT' then
+    insert into public.sync_state as current_state(user_id, revision, changed_at)
+    select affected.user_id, 1, pg_catalog.clock_timestamp()
+    from (select distinct user_id from new_rows where user_id is not null) as affected
+    where exists (select 1 from auth.users as owner where owner.id = affected.user_id)
+    on conflict (user_id) do update
+      set revision = current_state.revision + 1,
+          changed_at = excluded.changed_at;
+  elsif tg_op = 'UPDATE' then
+    insert into public.sync_state as current_state(user_id, revision, changed_at)
+    select affected.user_id, 1, pg_catalog.clock_timestamp()
+    from (
+      select user_id from new_rows where user_id is not null
+      union
+      select user_id from old_rows where user_id is not null
+    ) as affected
+    where exists (select 1 from auth.users as owner where owner.id = affected.user_id)
+    on conflict (user_id) do update
+      set revision = current_state.revision + 1,
+          changed_at = excluded.changed_at;
+  elsif tg_op = 'DELETE' then
+    insert into public.sync_state as current_state(user_id, revision, changed_at)
+    select affected.user_id, 1, pg_catalog.clock_timestamp()
+    from (select distinct user_id from old_rows where user_id is not null) as affected
+    where exists (select 1 from auth.users as owner where owner.id = affected.user_id)
+    on conflict (user_id) do update
+      set revision = current_state.revision + 1,
+          changed_at = excluded.changed_at;
   end if;
 
-  -- Cascades de exclusão da conta não devem tentar recriar a revisão do usuário.
-  if not exists (select 1 from auth.users where id = affected_user_id) then
-    if tg_op = 'DELETE' then return old; end if;
-    return new;
-  end if;
-
-  insert into public.sync_state as current_state(user_id, revision, changed_at)
-  values (affected_user_id, 1, pg_catalog.clock_timestamp())
-  on conflict (user_id) do update
-    set revision = current_state.revision + 1,
-        changed_at = excluded.changed_at;
-
-  if tg_op = 'DELETE' then return old; end if;
-  return new;
+  return null;
 end;
 $$;
 
 revoke execute on function public.xb_bump_sync_revision() from public, anon, authenticated;
 
-drop trigger if exists app_settings_bump_sync_revision on public.app_settings;
-create trigger app_settings_bump_sync_revision
-after insert or update or delete on public.app_settings
-for each row execute function public.xb_bump_sync_revision();
-
-drop trigger if exists couriers_bump_sync_revision on public.couriers;
-create trigger couriers_bump_sync_revision
-after insert or update or delete on public.couriers
-for each row execute function public.xb_bump_sync_revision();
-
-drop trigger if exists deliveries_bump_sync_revision on public.deliveries;
-create trigger deliveries_bump_sync_revision
-after insert or update or delete on public.deliveries
-for each row execute function public.xb_bump_sync_revision();
-
-drop trigger if exists daily_closings_bump_sync_revision on public.daily_closings;
-create trigger daily_closings_bump_sync_revision
-after insert or update or delete on public.daily_closings
-for each row execute function public.xb_bump_sync_revision();
+do $$
+declare
+  target_table text;
+  operation text;
+  trigger_name text;
+  referencing_clause text;
+begin
+  foreach target_table in array array['app_settings', 'couriers', 'deliveries', 'daily_closings'] loop
+    execute pg_catalog.format('drop trigger if exists %I on public.%I', target_table || '_bump_sync_revision', target_table);
+    foreach operation in array array['insert', 'update', 'delete'] loop
+      trigger_name := target_table || '_bump_sync_revision_' || operation;
+      execute pg_catalog.format('drop trigger if exists %I on public.%I', trigger_name, target_table);
+      if operation = 'insert' then
+        referencing_clause := 'referencing new table as new_rows';
+      elsif operation = 'update' then
+        referencing_clause := 'referencing old table as old_rows new table as new_rows';
+      else
+        referencing_clause := 'referencing old table as old_rows';
+      end if;
+      execute pg_catalog.format(
+        'create trigger %I after %s on public.%I %s for each statement execute function public.xb_bump_sync_revision()',
+        trigger_name, operation, target_table, referencing_clause
+      );
+    end loop;
+  end loop;
+end;
+$$;
 
 -- Proteção de integridade das taxas.
 -- Taxas personalizadas positivas continuam permitidas, mas um entregador com taxa
@@ -2171,5 +2186,98 @@ begin
     alter publication supabase_realtime add table public.sync_state;
   end if;
 end $$;
+
+commit;
+
+
+-- Fonte: supabase/migrations/20261204_batch_sync_revision_updates.sql
+-- Uma revisão só precisa indicar que houve alguma mudança no comando SQL.
+-- Incrementá-la por linha gerava milhares de gravações e mensagens Realtime
+-- ao importar/atualizar lotes de entregas.
+
+begin;
+
+create or replace function public.xb_bump_sync_revision()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if tg_op = 'INSERT' then
+    insert into public.sync_state as current_state(user_id, revision, changed_at)
+    select affected.user_id, 1, pg_catalog.clock_timestamp()
+    from (select distinct user_id from new_rows where user_id is not null) as affected
+    where exists (select 1 from auth.users as owner where owner.id = affected.user_id)
+    on conflict (user_id) do update
+      set revision = current_state.revision + 1,
+          changed_at = excluded.changed_at;
+  elsif tg_op = 'UPDATE' then
+    insert into public.sync_state as current_state(user_id, revision, changed_at)
+    select affected.user_id, 1, pg_catalog.clock_timestamp()
+    from (
+      select user_id from new_rows where user_id is not null
+      union
+      select user_id from old_rows where user_id is not null
+    ) as affected
+    where exists (select 1 from auth.users as owner where owner.id = affected.user_id)
+    on conflict (user_id) do update
+      set revision = current_state.revision + 1,
+          changed_at = excluded.changed_at;
+  elsif tg_op = 'DELETE' then
+    insert into public.sync_state as current_state(user_id, revision, changed_at)
+    select affected.user_id, 1, pg_catalog.clock_timestamp()
+    from (select distinct user_id from old_rows where user_id is not null) as affected
+    where exists (select 1 from auth.users as owner where owner.id = affected.user_id)
+    on conflict (user_id) do update
+      set revision = current_state.revision + 1,
+          changed_at = excluded.changed_at;
+  end if;
+
+  return null;
+end;
+$$;
+
+revoke execute on function public.xb_bump_sync_revision() from public, anon, authenticated;
+
+do $$
+declare
+  target_table text;
+  operation text;
+  trigger_name text;
+  referencing_clause text;
+begin
+  foreach target_table in array array[
+    'app_settings', 'couriers', 'deliveries', 'daily_closings', 'delivery_tombstones'
+  ] loop
+    execute pg_catalog.format(
+      'drop trigger if exists %I on public.%I',
+      target_table || '_bump_sync_revision', target_table
+    );
+
+    foreach operation in array array['insert', 'update', 'delete'] loop
+      trigger_name := target_table || '_bump_sync_revision_' || operation;
+      execute pg_catalog.format('drop trigger if exists %I on public.%I', trigger_name, target_table);
+
+      if operation = 'insert' then
+        referencing_clause := 'referencing new table as new_rows';
+      elsif operation = 'update' then
+        referencing_clause := 'referencing old table as old_rows new table as new_rows';
+      else
+        referencing_clause := 'referencing old table as old_rows';
+      end if;
+
+      execute pg_catalog.format(
+        'create trigger %I after %s on public.%I %s for each statement execute function public.xb_bump_sync_revision()',
+        trigger_name, operation, target_table, referencing_clause
+      );
+    end loop;
+  end loop;
+end;
+$$;
+
+-- Este índice nunca participa nas consultas remotas do aplicativo, que filtram
+-- por usuário e ordenam por data. Removê-lo reduz armazenamento e custo de escrita.
+drop index if exists public.deliveries_user_status_idx;
 
 commit;
